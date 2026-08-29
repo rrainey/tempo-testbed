@@ -1,0 +1,24 @@
+{
+  "name": "3-Way Formation \u2014 2026-08-15 18:33 UTC",
+  "description": "Auto-ingested by tempo-tb-ingest. Jumpers: chuck, jeff, roger. Exits: chuck: 18:33:40.059Z (ACCEL); jeff: 18:33:40.023Z (ACCEL); roger: 18:33:40.055Z (ACCEL). Session IDs: 858D2BB8 (chuck), 963598B1 (jeff), 217D588B (roger).",
+  "dropzone": {
+    "name": "Spaceland Dallas",
+    "lat_deg": 33.4569,
+    "lon_deg": -96.377,
+    "elevation_m": 233.0,
+    "timezone": "America/Chicago"
+  },
+  "jumpers": [
+    "chuck",
+    "jeff",
+    "roger"
+  ],
+  "baseJumper": "chuck",
+  "isSolo": false,
+  "tags": [
+    "20260815",
+    "3way",
+    "auto-ingested",
+    "formation"
+  ]
+}

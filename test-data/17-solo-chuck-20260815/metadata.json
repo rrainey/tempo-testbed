@@ -1,0 +1,21 @@
+{
+  "name": "Solo \u2014 chuck \u2014 2026-08-15 20:51 UTC",
+  "description": "Auto-ingested by tempo-tb-ingest. Jumpers: chuck. Exits: chuck: 20:51:33.348Z (PST). Session IDs: B0CC65CC (chuck).",
+  "dropzone": {
+    "name": "Spaceland Dallas",
+    "lat_deg": 33.4569,
+    "lon_deg": -96.377,
+    "elevation_m": 233.0,
+    "timezone": "America/Chicago"
+  },
+  "jumpers": [
+    "chuck"
+  ],
+  "baseJumper": "chuck",
+  "isSolo": true,
+  "tags": [
+    "20260815",
+    "auto-ingested",
+    "solo"
+  ]
+}
