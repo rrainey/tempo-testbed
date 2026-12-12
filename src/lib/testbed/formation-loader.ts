@@ -12,8 +12,7 @@ import { calibrateFallRate } from '@tempo/core/formation/coordinates';
 import { computeFallRateSeries } from '@tempo/core/analysis/fall-rate-series';
 import type { TimeSeriesPoint, ParticipantData } from '@tempo/core/formation/coordinates';
 import {
-  estimateOrientation,
-  interpolateQuaternionsToTimePoints,
+  estimateFormationPose,
   calibrateOrientationHumanAssisted,
   interpolateQuaternionsHumanAssisted,
 } from '@tempo/core/formation/orientation-estimator';
@@ -324,8 +323,12 @@ export function buildFormationData(
   const firstExitTime = exitTimes.length > 0 ? Math.min(...exitTimes) : undefined;
   computeAndApplyBaroCalibration(participants, metadata.baseJumper, firstExitTime);
 
-  // Body orientation estimation from $PIM2 quaternion data
-  const useHumanAssisted = calibration?.method === 'humanAssisted' &&
+  // Body orientation estimation via the unified pose pipeline
+  // (pocket-agnostic two-phase mounting + wind/drift heading + v110 offline AHRS fallback).
+  // In humanAssisted mode, per-jumper azimuth sliders apply client-side on top of
+  // this pose; if unified calibration is unavailable, fall back to the relative
+  // human-assisted calibration anchored at calibrationTimeOffset.
+  const hasHumanAssistedFallback = calibration?.method === 'humanAssisted' &&
     calibration.calibrationTimeOffset !== undefined;
 
   for (const participant of participants) {
@@ -333,22 +336,37 @@ export function buildFormationData(
     const events = jumperEvents.get(participant.userId);
     if (!parsedData || !events) continue;
 
-    const { im2Packets, logEntries } = parsedData;
-    if (im2Packets.length === 0) {
-      console.log(`[Orientation] No $PIM2 data for ${participant.userId} — skipping`);
+    const { im2Packets, imuPackets, logEntries } = parsedData;
+    if (im2Packets.length === 0 && imuPackets.length === 0) {
+      console.log(`[Orientation] No inertial data for ${participant.userId} — skipping`);
       continue;
     }
-
-    console.log(`[Orientation] ${participant.userId}: ${im2Packets.length} PIM2 packets (method: ${useHumanAssisted ? 'human-assisted' : 'automatic'})`);
 
     const targetTimeOffsets = participant.timeSeries.map(ts => ts.timeOffset);
     let orientationSamples;
 
-    if (useHumanAssisted) {
-      // Human-assisted: record AHRS quaternion at calibration time.
-      // At t_cal, orientation = identity (belly-down).  At other times,
-      // orientation tracks relative rotation from that reference.
-      // Azimuth (yaw) is applied client-side for real-time feedback.
+    const poseResult = estimateFormationPose(
+      parsedData,
+      events,
+      targetTimeOffsets,
+      jumpRunTrack,
+      { allowOfflineAhrs: true },
+    );
+
+    if (poseResult && poseResult.samples.length > 0) {
+      const c = poseResult.calibration;
+      const windStr = c.windEstimate
+        ? ` wind=${c.windEstimate.speed_mps.toFixed(1)}m/s→${c.windEstimate.toDir_degT.toFixed(0)}°T Vair=${c.windEstimate.canopyAirspeed_mps.toFixed(1)}m/s`
+        : '';
+      console.log(
+        `[Orientation] ${participant.userId}: unified pose (${c.ahrsSource}, ${c.mountMethod}` +
+        `${c.interAxisAngle_deg != null ? ` ${c.interAxisAngle_deg.toFixed(1)}°` : ''}, ` +
+        `${c.yawMethod}, drift=${(c.yawDrift_degPerSec * 60).toFixed(1)}°/min, ` +
+        `tilt=${c.tiltResidual_deg.toFixed(1)}°${windStr})`
+      );
+      orientationSamples = poseResult.samples;
+    } else if (hasHumanAssistedFallback && im2Packets.length > 0) {
+      console.log(`[Orientation] ${participant.userId}: falling back to human-assisted calibration`);
       const cal = calibrateOrientationHumanAssisted(
         logEntries, im2Packets,
         calibration.calibrationTimeOffset!,
@@ -359,16 +377,8 @@ export function buildFormationData(
         im2Packets, targetTimeOffsets, cal.q_ref
       );
     } else {
-      // Automatic: freefall + landing + heading correction
-      const estimate = estimateOrientation(im2Packets, logEntries, events);
-      if (!estimate) continue;
-
-      console.log(`[Orientation] Estimated q_D→B for ${participant.userId}: quality=${estimate.quality.toFixed(2)}`);
-
-      orientationSamples = interpolateQuaternionsToTimePoints(
-        im2Packets, targetTimeOffsets, estimate.q_D_to_B,
-        estimate.q_NED_to_R, jumpRunTrack
-      );
+      console.log(`[Orientation] ${participant.userId}: orientation calibration unavailable — skipping`);
+      continue;
     }
 
     // Write orientation_q into the participant's time series

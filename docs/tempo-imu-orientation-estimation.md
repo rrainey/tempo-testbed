@@ -1,169 +1,172 @@
-# Tempo-BT: Estimating Skydiver Body Orientation from IMU Data
+# Tempo-BT: Skydiver Pose & Orientation Estimation
 
-*Background document for the Tempo project, February 2026*
-
----
-
-## The Core Problem
-
-The ICM-42688-V IMU on the Tempo-BT device continuously updates an orientation quaternion, output in the `$PIM2` sentences in the device log. This quaternion gives us the device's orientation relative to some reference frame (call it **R** — likely a gravity-aligned frame established at boot, with arbitrary heading). We need a fixed rotation that maps from device frame to a defined skydiver body frame. Once we have that, we can chain the transformations to display body orientation in NED.
+*Master technical reference for the Tempo ecosystem (`tempo-bt`, `tempo-core`, `tempo-testbed`). Originally drafted February 2026; expanded December 2026 to document all current on-device and analysis-side implementations, empirical corpus benchmarks, verified bugs, and improvement directions.*
 
 ---
 
-## Frame Definitions
+## 1. The Core Problem
 
-### Skydiver Body Frame (B)
+A Tempo-BT logger rides loosely in a skydiver's jumpsuit chest pocket or pouch, with no fixed mechanical mount and (by default) no magnetometer heading lock. As a result, **two unknown transforms** separate the logged inertial data from the skydiver's true world-frame pose:
 
-Defined analogously to the AIAA aircraft body frame:
+1. **Mounting / Pocket Transform (`R_B←D` / `q_D→B`)**: How the device's PCB/sensor frame (`D`) sits relative to the skydiver's torso/body frame (`B`). Unknown for each jump, assumed approximately constant throughout the jump.
+2. **Inertial Heading Offset (`ψ` / `q_NED←E`)**: In 6-DOF (IMU-only) mode, the on-device AHRS locks pitch and roll to gravity in a pseudo-NED Earth frame (`E`, called `R` in the formation module), but its heading starts at an arbitrary azimuth at boot and drifts over time due to uncompensated gyroscope bias.
 
-- **+X_b**: out of chest ("forward" when standing, "down" in stable belly-to-earth freefall)
-- **+Y_b**: right
-- **+Z_b**: down (when standing)
-- Right-handed: **Y_b = Z_b × X_b**
-
-### Device Frame (D)
-
-The IMU's sensor frame, fixed relative to the PCB. Orientation relative to the jumper's body depends on how the device sits in the chest pocket — unknown but approximately constant for a given jump.
-
-### Reference Frame (R)
-
-The frame the AHRS filter quaternion is referenced to. When using a Madgwick/Mahony complementary filter with the ICM-42688, this is typically gravity-aligned with an arbitrary (gyro-integrated) heading at boot. Pitch and roll are corrected to gravity; heading drifts without a magnetometer.
-
-The Device Frame is invisible to the logged data.  The R frame is what is logged in PIMU and PIM2 log sentences.
-
-### NED (North-East-Down)
-
-The standard earth-fixed navigation frame.
-
-### The Key Unknown
-
-**R_D→B** — the fixed rotation from device frame to body frame. The device sits in the chest pocket at some unknown but approximately constant orientation relative to the jumper's torso.
+Recovering skydiver pose requires reverse-engineering both transforms from flight-phase physics (atmospheric freefall drag, quasi-steady canopy flight, GNSS velocity/ground track, and—when enabled—magnetometer readings).
 
 ---
 
-## What Each Flight Phase Gives Us
+## 2. End-to-End Architecture & Coordinate Frames
 
-### Stable Belly-to-Earth Freefall → Body +X_b Direction
+```mermaid
+flowchart LR
+    subgraph FW["tempo-bt Firmware (nRF5340)"]
+        ICM["ICM-42688-V\n200 Hz FIFO\n±8g, ±500 dps"] --> AHRS["Fusion AHRS (NED)\n6-DOF default\n(mag_mode=0)"]
+        MAG["MMC5983MA Mag\n(disabled by default)"] -.-> AHRS
+        AHRS --> LOG["Aggregator (20 Hz)\n$PIMU + $PIM2\n(+$PMAG if enabled)"]
+    end
 
-During stable freefall, the jumper is arched, chest facing earth. Body +X_b points approximately straight down, which is NED +D = [0, 0, 1]\_NED.
+    subgraph CORE["tempo-core Ingestion"]
+        LOG --> DR["DropkickReader\n• 20 Hz imuPackets / im2Packets\n• GNSS-cadence logEntries\n• $PMAG not parsed"]
+    end
 
-The quaternion q(t) from the AHRS gives us R\_R→D(t). If R is gravity-aligned, then "down" in R is [0, 0, 1]\_R (assuming R uses a down-positive Z convention; adjust sign if it uses up-positive). We can rotate this into device frame:
+    subgraph EST["Unified Pose Engine (tempo-core)"]
+        DR --> OFF["offline-ahrs.ts\n20 Hz Mahony Fallback\n(v110 / missing $PIM2)"]
+        DR --> TORSO["analysis/torso-orientation.ts\n• Two-phase pocket-agnostic R(T←IMU)\n• Canopy wind + linear yaw-drift fit\n• Final-approach / single-window fallback"]
+        OFF --> TORSO
+        TORSO --> FORM["formation/orientation-estimator.ts\nestimateFormationPose()\nActive Body→BEF quaternions"]
+    end
 
-> **d\_D(t) = q(t) ⊗ [0, 0, 1]\_R ⊗ q(t)\***
+    subgraph USE["Consumers (tempo-testbed + tempo-core)"]
+        FORM --> FV["FormationViewer.tsx\n3D HumanoidMesh\n(+ optional manual azimuth trim)"]
+        TORSO --> OA["opening-anomalies.ts\nOff-heading & Line Twist"]
+        TORSO --> LF["landing-flare.ts\n2D Flare Stick Figures"]
+    end
+```
 
-This vector d\_D(t), expressed in device coordinates, should correspond to body +X\_b during stable freefall. Average it over the stable phase to get a clean estimate:
+### Coordinate Frame Definitions
 
-> **x̂\_b^D = normalize( mean( d\_D(t) ) )** over the stable freefall window
+| Frame | Symbol | Axes Definition | Notes |
+|---|---|---|---|
+| **Device / IMU** | `D` / `IMU` | ICM-42688-V body axes on PCB (`±Z` is flat enclosure face normal) | Raw specific force (`m/s²`) and angular rate (`rad/s`) logged in `$PIMU`. |
+| **AHRS Earth** | `E` (or `R`) | Gravity-aligned NED: `+Z` down, `+X/+Y` horizontal at arbitrary, drifting azimuth | On-device Fusion AHRS reference frame (`FusionConventionNed`). |
+| **Navigation** | `NED` | `+X` True North, `+Y` East, `+Z` Down | Standard aviation frame; used for GNSS track and `torso-orientation.ts`. |
+| **Base Exit Frame** | `BEF` | Origin at base jumper; `+X` along jump-run track, `+Y` right, `+Z` down | Used by `FormationViewer.tsx`; mapped to Three.js world via `X→X, Y→Z, Z→-Y`. |
+| **Body / Torso** | `B` / `T` | `+X` forward (out of chest when standing), `+Y` right, `+Z` down (head→feet) | Right-handed (`Y = Z × X`). Belly-to-earth freefall corresponds to pitch `≈ -90°` (`+X` down, `-Z` head forward). |
 
-**Note on accelerometer behavior in atmospheric freefall**: unlike freefall in a vacuum, a skydiver in the atmosphere does not experience zero-g. During the first few seconds after exit, gravity exceeds drag and the accelerometer reads below 1g (reduced apparent gravity), but this is brief. As the jumper accelerates toward terminal velocity (~10–15 seconds after exit), drag rises to equal weight and the accelerometer returns to reading approximately 1g. Additionally, the forward velocity imparted by the aircraft bleeds off due to drag, producing a lateral deceleration sensed by the IMU. The net result is that the accelerometer is never truly zero — the AHRS filter retains gravity observability throughout freefall, and the quaternion does not suffer pure-gyro drift. The stable freefall window (exit+12s onward) is at terminal velocity where the AHRS has a clean 1g gravity reference, making the +X\_b estimate reliable.
+### Physical Observables by Flight Phase
 
-### Prior Landing Phase (150–50 ft AGL) → Body +Z_b Direction
-
-Under canopy, the jumper hangs approximately upright. Body +Z\_b (down when standing) aligns closely with gravity. And critically, the parachute descent is quasi-steady — low acceleration, no turbulence compared to freefall — so the accelerometer reads clean gravity.
-
-The accelerometer measures specific force (proper acceleration), which in steady or quasi-steady flight equals −g in the gravity direction. If gravity points along body +Z\_b, then the accelerometer in body frame reads approximately [0, 0, −g]\_B. In device frame, the accelerometer output is:
-
-> **a\_D(t) ≈ −g · ẑ\_b^D**
-
-where ẑ\_b^D is the body +Z axis expressed in device coordinates. Therefore:
-
-> **ẑ\_b^D = normalize( −mean( a\_D(t) ) )** over the prior-landing window
-
-This is the more reliable of the two estimates because it comes directly from a physical measurement (accelerometer) during a phase where the sensor has full gravity observability. No quaternion drift involved.
-
-### Optional: GPS Track Heading During Canopy → Body +X_b Heading Component
-
-Under canopy, the jumper faces approximately into the direction of travel (the parachute pulls them forward). Body +X\_b projected onto the horizontal plane should align with the GPS ground track heading. If `$GNVTG` gives course-over-ground θ during the canopy phase, then in NED:
-
-> **x̂\_b^NED\_horizontal ≈ [cos(θ), sin(θ), 0]\_NED**
-
-This isn't strictly necessary for the initial estimate (we can get +X from freefall), but it provides an independent cross-check and could be used to resolve heading ambiguity if the AHRS reference frame heading is unknown.
-
----
-
-## Constructing the Rotation Matrix
-
-We now have two vectors in device frame — x̂\_b^D (from freefall) and ẑ\_b^D (from canopy) — that should ideally be orthogonal but won't be exactly, due to measurement noise and the fact that the jumper isn't perfectly belly-to-earth or perfectly upright.
-
-### Orthogonalization
-
-Prioritize ẑ\_b^D (the more reliable measurement):
-
-1. **Keep ẑ\_b^D as-is** (directly from accelerometer, high confidence).
-2. **Remove the ẑ\_b^D component from x̂\_b^D** to enforce orthogonality:
-   - x̂'\_b^D = x̂\_b^D − (x̂\_b^D · ẑ\_b^D) ẑ\_b^D
-   - x̂\_b^D = normalize(x̂'\_b^D)
-3. **Complete the right-handed system** via cross product:
-   - ŷ\_b^D = ẑ\_b^D × x̂\_b^D
-
-### Rotation Matrices
-
-Three orthonormal vectors {x̂\_b^D, ŷ\_b^D, ẑ\_b^D} — the body frame axes expressed in device frame coordinates — form the rotation matrix from body to device:
-
-> **R\_B→D = [ x̂\_b^D | ŷ\_b^D | ẑ\_b^D ]** (columns are the body axes in device coords)
-
-And the inverse (device to body):
-
-> **R\_D→B = R\_B→D^T** (rows are the body axes in device coords)
-
-This can be converted to a quaternion **q\_D→B** using standard DCM-to-quaternion conversion.
+- **Stable Belly-to-Earth Freefall**: Unlike freefall in a vacuum, a skydiver in the atmosphere is only near 0 g briefly after exit. By ~10–15 s after exit (terminal velocity), aerodynamic drag balances weight and the accelerometer again reads ~1 g (`~9.81 m/s²`) opposing gravity (i.e., specific force pointing upward, chest-to-back `-X_b`, so `-f` points out of the chest `+X_b`). Because skydivers fly with a chest arch, the raw angle between canopy `-f` and freefall `-f` across the corpus sits in **`67.5°–92.5°`**.
+- **Steady Canopy Flight**: Under an open canopy in straight, unaccelerated glide, the accelerometer measures a clean ~1 g specific force opposing gravity (`a_D ≈ -g · ẑ_upright^D`). Because sport jumpers vary their harness posture (sometimes loosening the chest strap to lean forward), no artificial harness-recline offset is imposed; steady canopy flight defines `0°` upright pitch directly.
+- **Canopy Ground Track (`$GNVTG`) & Wind**: Under canopy, the jumper hangs facing into the canopy's airspeed vector (`v_ground(t) = W + V_air · u(heading(t))`). Across multiple steady canopy legs, wind vector `W`, canopy airspeed `V_air`, AHRS yaw offset `ψ_0`, and linear gyro yaw drift `ω_drift` are jointly observable. On final approach, parachutists are trained to land directly into the wind, making final approach a low-crab fallback heading anchor when a canopy ride lacks heading diversity (bearing in mind that wind direction and speed can shear with altitude between opening and landing).
 
 ---
 
-## The Full Transformation Chain
+## 3. On-Device Firmware Pipeline (`tempo-bt`)
 
-To display body orientation in NED at any time t:
+Primary source files (under `tempo-bt/zephyr/tempo-bt-v1/`):
+- `src/services/orientation.c` & `include/services/orientation.h`
+- `src/services/imu_icm42688.c`
+- `src/services/mag_mmc5983ma.c`
+- `src/services/aggregator.c`
+- `src/config/settings.c`
+- `Fusion/FusionAhrs.c`, `Fusion/FusionAhrs.h`, `Fusion/FusionBias.c`
 
-1. The AHRS gives **q\_R→D(t)** from `$PIM2`.
-2. We estimated **q\_D→B** (fixed for the jump).
-3. We need **q\_R→NED** (a fixed heading rotation if R is gravity-aligned but heading-unknown).
+### Implementation Summary
+- **IMU Sampling**: ICM-42688 / ICM-42688-V hardware FIFO polled every 20 ms (`FIFO_POLL_PERIOD_MS = 20`) at **200 Hz**, configured to **`±8 g`** and **`±2000 °/s`** (`imu_icm42688.c`; raised from `±500 °/s` in December 2026 after corpus analysis showed `±500.3 °/s` saturation on 4 of 31 jumps). Sample timestamps are reconstructed by stepping backward from the FIFO drain time in 5 ms increments.
+- **AHRS Evolution**:
+  - **v1.0.0 (`$PVER` 110)**: Used a simplified custom Fusion subset (`src/attic/fusion.c`) with incompatible rejection/feedback behavior. All 9 v110 logs in the test corpus fail gravity-agreement checks.
+  - **v1.2.0+ (`$PVER` 112/114/115)**: Switched to upstream `xioTechnologies/Fusion` (commit `b1d09be`). Runs continuously from boot and is never reset between flights (`orientation_reset()` and `orientation_set_heading()` exist in the API but have no callers).
+- **AHRS Settings (`aggregator.c` & `orientation.c`, updated December 2026)**:
+  - `convention = FusionConventionNed`
+  - `gain = 0.5f` (ramps down from `INITIAL_GAIN = 10.0f` over `INITIALISATION_PERIOD = 3.0f` s; in no-mag mode, `FusionAhrsSetHeading(ahrs, 0.0f)` zeroes yaw during initialization)
+  - `gyroscopeRange`: dynamically read from `imu_get_config()` (`2000.0f` dps) so AHRS saturation recovery always matches the hardware range
+  - `accelerationRejection = 10.0f` (degrees), `magneticRejection = 10.0f` (degrees)
+  - `recoveryTriggerPeriod`: configured as `5.0f` seconds and converted internally via `roundf(recovery_trigger_period / sample_period)` → **`1000` samples** at 200 Hz
+  - **Gyroscope Bias Compensation (`FusionBias`)**: Wired into `orientation.c` at 200 Hz. Adapts on stationary periods (`< 3 °/s` for `5 s`) while on the ground (`IDLE` / `ARMED`), and freezes (`orientation_set_bias_tracking(false)`) during active flight logging (`aggregator_start()` → `aggregator_stop()`) so slow coordinated aircraft climbing turns cannot corrupt the learned offset. Raw uncompensated readings remain logged in `$PIMU`.
+- **Logged Quaternion Convention (`$PIM2`)**: `FusionAhrs` maintains the **Sensor → Earth** quaternion `q_E←D`, such that `v_earth = R(q) · v_sensor` (verified in `FusionAhrsGetEarthAcceleration()` and empirically confirmed across all 22 v112+ logs).
+- **Magnetometer Status**: The MMC5983MA driver, SET/RESET bridge-offset elimination, diagonal hard/soft-iron NVM calibration, PCB axis remap (`IMU +X = MAG -Y`, `+Y = +X`, `+Z = -Z`), and `$PMAG` logging are implemented, with `app_settings.mag_mode` defaulting to **`0` (disabled)**. In December 2026, magnetometer polling was decoupled from the 200 Hz per-sample loop to **25 Hz** (`MAG_POLL_DIVIDER = 2`) in the orientation thread with cached `orientation_get_latest_mag()` for `aggregator.c`, eliminating both the 200 Hz I2C overload and the cross-thread I2C race. `DropkickReader` in `tempo-core` now parses `$PMAG` into `magPackets`.
+- **Logging Cadence**: `aggregator.c` emits paired `$PIMU` (latest single 200 Hz raw sample, unaveraged) and `$PIM2` (current quaternion) sentences at **20 Hz** (50 ms interval).
 
-> **q\_R→B(t) = q\_D→B ⊗ q\_R→D(t)**
+### Historical Firmware Bugs Resolved (December 2026 — present in historical v1.2–v1.7.1 logs)
 
-This gives body orientation relative to the AHRS reference frame. If R is already NED-aligned (or close enough), this is directly usable. If R has an unknown heading offset, it can be solved using the GPS track heading during canopy flight:
-
-- Under canopy, body +X\_b projected horizontal should match GPS course θ.
-- The heading correction q\_R→NED is a rotation about the vertical axis (down) by the difference between the observed body +X heading in R-frame and the GPS heading.
-- This is a single scalar unknown (yaw offset) that can be averaged over the canopy phase.
-
-Final result:
-
-> **q\_NED→B(t) = q\_D→B ⊗ q\_R→D(t) ⊗ q\_NED→R**
-
-Or equivalently, **q\_B→NED(t)** for converting body vectors to NED for display.
-
----
-
-## Practical Considerations for Implementation
-
-### Selecting the Stable Freefall Window
-
-Use `$PST` state = JUMPED, then look for a segment where the quaternion rate-of-change is low (the jumper is in a stable arch, not spinning or transitioning). Exclude the first few seconds after exit (tumbling/instability) and the last ~15 seconds before deployment (tracking). A reasonable default: exit+10s through deployment−20s.
-
-### Selecting the Prior-Landing Window
-
-Defined as 150–50 ft AGL. The jumper is on final approach, forward velocity, low sink rate, no aggressive turns. Compute AGL from the barometric altitude minus the surface elevation (from GPS or DZ metadata). Verify steady-state by checking that the accelerometer magnitude is close to 1g (no aggressive maneuvers).
-
-### Degenerate Cases
-
-If the jump has very short freefall (hop-n-pop), the algorithm needs fallback logic. One fallback might be to use the direction of the track-made-good while on final approach to landing. A track-made-good vector perpendicular to the gravity-derived +Z-vector is usable as the +X-vector. For the testbed, flagging this as "insufficient data for orientation estimate" is appropriate initially.
-
-### Sensitivity / Quality Check
-
-The angle between the raw (pre-orthogonalization) x̂\_b^D and ẑ\_b^D should be somewhere around 90°. If it's significantly different (say, less than 60° or greater than 120°), something is wrong — either the flight phases were misidentified, or the device moved in the pocket during the jump. Reporting this angle as a quality metric gives the user confidence in the estimate.
-
-### Manual Adjustment ("Grab and Reorient")
-
-Store q\_D→B as an editable parameter in the baseline/metadata. The automated estimate seeds it; the reviewer can apply a manual correction quaternion on top. The viewer reads the current q\_D→B and applies it uniformly. This is a future capability to be layered on after the automated estimate is working.
+1. **`recoveryTriggerPeriod` units mismatch (`orientation.c`)**: Previously cast `5.0f` seconds directly to `(unsigned int)5` samples (**25 ms** at 200 Hz instead of 5 s = `1000` samples), bypassing accelerometer rejection after 25 ms of sustained dynamic acceleration. Fixed via `roundf(recovery_trigger_period / sample_period)`.
+2. **`gyroscopeRange` mismatch & `±500 °/s` saturation (`imu_icm42688.c` / `orientation.c`)**: Hardware previously ran at `±500 °/s` (clipping at `500.3 °/s` on 4 of 31 corpus logs) while Fusion was told `2000.0f` dps. Raised hardware default to `±2000 °/s` and synced `gyroscopeRange` dynamically via `imu_get_config()`.
+3. **Missing gyroscope bias compensation**: `FusionBias` was bundled but never called, leaving 10–60 °/min yaw drift in `$PIM2`. Now wired in with ground-only adaptation and in-flight freeze.
+4. **Magnetometer 200 Hz I2C overload & thread race**: Previously called blocking `mag_read_fusion()` on every 200 Hz IMU sample AND `mag_read()` concurrently from `aggregator.c`. Now polled at 25 Hz inside `orientation_thread_fn` and shared via `orientation_get_latest_mag()`.
+5. **Misleading unit comments**: Fixed `acceleration_rejection` / `magnetic_rejection` comments from `m/s²` / `uT` to **degrees**.
 
 ---
 
-## Summary
+## 4. Log Ingestion (`tempo-core`)
 
-| Flight Phase | Observable | Body Axis Recovered | Measurement Source | Reliability |
+Primary source files (`tempo-core/src/analysis/`):
+- `dropkick-reader.ts`
+- `log-parser.ts`
+
+`DropkickReader` produces two parallel inertial representations from each flight log:
+- **Full-rate 20 Hz streams**: `im2Packets` (`$PIM2`) and `imuPackets` (`$PIMU`), correlated to UTC/log `timeOffset` via `$PTH` anchors.
+- **GNSS-cadence resampled entries**: `logEntries` (`KMLDataV1[]`), where `accel_mps2` and `rot_rps` are averaged over each GNSS interval (1 Hz during climb/ground, 10 Hz during freefall/canopy).
+
+`$PMAG` sentences are parsed into `magPackets` (20 Hz calibrated magnetic field in µT) when present.
+
+---
+
+## 5. Unified Analysis-Side Pipeline (Current — Implemented December 2026)
+
+All analysis-side consumers (`FormationViewer`, `opening-anomalies`, `landing-flare`, and `tools/torso-orientation/validate.ts`) now share a single unified pose calibration engine in `tempo-core/src/analysis/torso-orientation.ts`, backed by an offline 20 Hz AHRS fallback in `tempo-core/src/analysis/offline-ahrs.ts` and exposed to the 3D Formation Viewer via `estimateFormationPose()` in `tempo-core/src/formation/orientation-estimator.ts`.
+
+### Stage 1: AHRS Stream Resolution (`resolveAhrsStream` + `runOfflineAhrs`)
+- **v112+ logs (`$PVER ≥ 112`)**: Uses the 200 Hz-integrated `$PIM2` stream directly (avoiding 20 Hz gyro aliasing during fast spins). Quaternion convention (`sensor-to-earth` vs. `earth-to-sensor`) is auto-verified against canopy gravity using a hemisphere-aligned quaternion mean (`averageQuaternions`) over the calibration window instead of a single sample.
+- **Legacy v110 logs (`$PVER < 112`) or corrupted/missing `$PIM2`**: When `allowOfflineAhrs: true` is passed (enabled in `analysis-runner.ts`, `formation-loader.ts`, and `validate.ts`), automatically runs `runOfflineAhrs()` — a 20 Hz gravity-gated Mahony complementary filter with exact exponential-map quaternion integration, `[8.3, 11.3] m/s²` magnitude gating, and a 3 s (60-sample) recovery trigger — producing NED Sensor→Earth quaternions directly from `$PIMU`.
+
+### Stage 2: Pocket-Agnostic Mounting Calibration (`twoPhasePocketTransform`)
+- **Quiet Canopy Window (`z_T`)**: Slides a 5 s window over `[deploy+20s, landing-8s]` using 20 Hz `$PIMU` + GNSS track (`findCalibrationWindow`). Sets `z_T = normalize(-meanF_canopy)`.
+- **Quiet Freefall Window (`x_T`)**: Slides an adaptive 2–4 s window over terminal freefall (`findFreefallWindow`) minimizing `|mean(|f|) - g| + std(|f|) + 4·gyroRms + 10·(1 - coherence)` with `coherence ≥ 0.85` and `7.0 ≤ mean(|f|) ≤ 12.5 m/s²`.
+- **Two-Phase Orthogonalization**: Takes `x_raw = normalize(-meanF_freefall)`, validates `interAxisAngle_deg ∈ [45°, 125°]`, projects `x_raw ⊥ z_T`, and sets `y_T = z_T × x_T`. Works for **any** pocket orientation (eliminating the 15°–55° `IMU ±Z` azimuth errors seen on real jumps) and resolves sign automatically.
+- **Fallback**: For hop-n-pops with insufficient freefall (or when `forwardSign` is explicitly supplied), falls back cleanly to classical `IMU ±Z` TRIAD (`mountMethod: 'triad-z-fallback'`).
+
+### Stage 3: Wind-Aware Heading & Linear Gyro Yaw-Drift Fit (`fitCanopyWindAndYawDrift`)
+- Samples steady canopy flight at 0.5 s cadence (`gyroRms ≤ 0.45 rad/s`, `|f| ≈ g`, `|roll| ≤ 22°`, `|pitch| ≤ 28°`, and `|Δtrack| ≤ 15°/s` to exclude turn boundaries).
+- When conditioning passes (`≥ 16` samples, span `≥ 20 s`, heading resultant `R_hdg ≤ 0.85`), solves the exact 4×4 linear least squares for `(W_N, W_E, V_air·cos ψ_0, V_air·sin ψ_0)` across `v_ground(t) = W + V_air · u(yaw_E(t) + ψ_0 + ω_drift·(t - t_ref))`.
+- When span `≥ 30 s` and `R_hdg ≤ 0.80`, optimizes linear yaw drift `ω_drift ∈ [-60, +60] °/min` with light quadratic regularization, accepting non-zero drift only when it meaningfully reduces velocity RMS (`≥ 5%` or `≥ 0.15 m/s`).
+- Physical sanity gates: `7 ≤ V_air ≤ 25 m/s`, `W ≤ 20 m/s`, `RMS ≤ 3.0 m/s`.
+- **Graceful Fallbacks**: If heading diversity is too narrow (e.g., straight-in canopy ride), prefers an into-the-wind **final-approach** anchor (`[landing-18s, landing-5s]`, minimal crab) and otherwise uses the primary quiet calibration window (`ω_drift = 0`).
+
+### Stage 4: Unified Output & Fixed Formation Viewer Pipeline
+- **NED Attitude (`torsoMatrixAt` / `torsoAttitudeAt`)**: `R(NED←T)(t) = Rz(ψ(t)) · R(E←IMU)(t) · R(T←IMU)ᵀ` with `ψ(t) = ψ_0 + ω_drift · clamp(t - t_ref, -300, 300)`.
+- **Base Exit Frame Quaternions (`torsoQuatInBaseExitFrame` / `estimateFormationPose`)**: Directly computes the active **Body → Base Exit Frame** quaternion `q_BEF←T(t) = matToQuat(Rz(-jumpRunTrack_degT) · R(NED←T)(t))` without passing through gimbal-locked Euler angles, then SLERPs onto GNSS timestamps.
+- **Legacy Entry Points Fixed**: Both `estimateOrientation()` (corrected `Sensor→Earth` conjugate + `[45°, 125°]` gate + active `Body→BEF` chain) and `interpolateQuaternionsHumanAssisted()` (fixed `q_delta_earth ⊗ Q_BELLY_DOWN` order so horizontal turns yaw cleanly instead of barrel-rolling) were also fixed; in `formation-loader.ts`, Manual mode applies per-jumper azimuth sliders as a world-up heading trim on top of the unified pose.
+
+---
+
+## 6. Historical Legacy Approaches (Replaced / Fixed)
+
+Prior to unification, three disconnected approaches existed across `formation/orientation-estimator.ts` and `analysis/torso-orientation.ts`:
+
+- **Legacy Approach A (Formation Auto `estimateOrientation`)**: Inverted the `$PIM2` quaternion convention (`Earth→Sensor` instead of Fusion's `Sensor→Earth`, causing 45°–69° errors vs. freefall `-accel`), used an unrealistic `< 63°` inter-axis rejection gate, failed on short freefalls (`deploy - exit < 35 s`), lacked a v110 gate, and failed on **10 of 22** modern (v112+) corpus logs.
+- **Legacy Approach B (Formation Manual `interpolateQuaternionsHumanAssisted`)**: Never solved `q_D→B` and computed `Q_BELLY_DOWN ⊗ q_delta`, applying Earth-frame rotations in the standing mesh's local frame so flat horizontal freefall turns rendered as barrel rolls around the spine.
+- **Legacy Approach C (Early Torso TRIAD `torso-orientation.ts`)**: Used the correct `sensor-to-earth` convention and 20 Hz `$PIMU`, passing 22/22 v112+ logs on tilt residual (`≤ 9.7°`), but relied on a hard-coded `IMU ±Z = chest normal` pocket assumption (15°–55° off on angled pockets, causing Roger/Chuck to show `±57°–67°` roll and `-31°` pitch in freefall), single-sample quaternion lookup, static yaw `ψ` (ignoring 10–60°/min gyro drift and wind crab), and rejected all v110 logs.
+
+---
+
+## 7. Empirical Corpus Benchmark (All 31 Flight Logs in `test-data/`)
+
+### Before vs. After Unification
+
+| Corpus Segment | Logs | Legacy Formation Auto | Legacy Torso TRIAD | **Unified Pipeline (Current)** |
 |---|---|---|---|---|
-| Stable freefall | Gravity direction via quaternion | +X\_b (chest = down) | AHRS quaternion (gravity-corrected at terminal velocity) | High (1g reference at terminal) |
-| Prior landing (150–50 ft AGL) | Gravity direction via accelerometer | +Z\_b (down when upright) | Raw accelerometer | High (direct measurement, quasi-steady) |
-| Canopy flight (GPS track) | Heading via course-over-ground | +X\_b horizontal component | GPS `$GNVTG` | Moderate (heading only, no pitch) |
+| **v110 (`1.0.0`)** | 9 logs (`01`–`04`) | Unchecked / invalid | Refused (`< 112`) | **8/9 calibrated via `offline-pimu` + `two-phase`** (`tilt 0.7°–4.1°`, `ffPitch -68.9° to -86.3°`, 7/8 `wind-fit`). Only failure is `02/russ` (missing deployment event). |
+| **v112 (`1.2.0`)** | 3 logs (`05`) | 1/3 pass | 3/3 pass (`tilt 0.0°–5.1°`) | **3/3 pass** (`two-phase`, all 3 `wind-fit`: Riley `8.6@188°`, Russ `8.6@199°`, Scott `9.4@168°`, `ffPitch -67.7° to -72.7°`). |
+| **v114 (`1.4.0`)** | 9 logs (`06`–`12`) | 7/9 pass | 9/9 pass (`tilt 0.0°–7.6°`) | **9/9 pass** (`two-phase`, `tilt 0.2°–4.8°`, `ffPitch -63.4° to -85.1°`; 7 `wind-fit`, 2 `final-approach`; Jump 12 Riley & Scott_Z match at `4.7 m/s @ 194°/199°`). |
+| **v115 (`1.5.0`)** | 10 logs (`13`–`18`) | 4/10 pass | 10/10 pass, but 6 logs showed `±57°–67°` roll leakage (`ffPitch -31° to -49°`) | **10/10 pass** (`two-phase`, `tilt 0.5°–4.2°`, `ffPitch -63.5° to -84.4°` — zero roll leakage; 8 `wind-fit`, 2 `final-approach`). |
+| **Total** | **31 logs** | 12/22 v112+ (invalid on v110) | 22/31 (6 with pocket roll error) | **30/31 calibrated cleanly** (100% of logs with detected events; `tilt 0.2°–6.4°`, 25 `wind-fit`, 4 `final-approach`, 1 `single-window`). |
 
-The approach uses two independent flight regimes to recover two of the three body axes, which is exactly what's needed to fully constrain the rotation (the third axis follows by cross product). The math is standard rotation algebra and chains cleanly through the quaternion pipeline the firmware already produces.
+---
+
+## 8. Remaining Roadmap (Next Phases)
+
+1. **Field Validation of Firmware AHRS Updates & 9-DOF Magnetometer (`tempo-bt`)**:
+   - Bench- and flight-test the updated firmware (`recoveryTriggerPeriod = 1000` samples, `±2000 °/s` gyro range, ground-adapted/flight-frozen `FusionBias`, and 25 Hz cached magnetometer polling) to measure post-fix yaw drift and dynamic tilt stability.
+   - Run controlled field tests with calibrated 9-DOF magnetometer (`mag_mode = 2`) and validate `$PMAG` ingestion and heading lock in freefall/canopy (including magnetic disturbance rejection inside the jump aircraft).
+2. **Enclosure / Mounting Ergonomics**: Explore wider enclosure base or chest-centered harness/jumpsuit mounting to further stabilize pocket geometry.
+3. **Altitude-Varying Wind & Advanced Offline Smoothing**: Extend canopy wind modeling to handle altitude wind shear (e.g., upper vs. lower canopy layers) and optionally evaluate an offline forward-backward RTS smoother / EKF for full-jump bias and attitude estimation.

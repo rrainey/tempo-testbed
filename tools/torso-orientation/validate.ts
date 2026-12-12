@@ -55,8 +55,14 @@ const quat: QuatSample[] = data.im2Packets
 console.log(`streams: imu=${imu.length} track=${track.length} quat=${quat.length}`);
 
 // Calibration search: mid-canopy, clear of the opening and the landing pattern.
+const ffDur = deploy - exit;
+const ffStart = exit + Math.min(10, Math.max(4, ffDur * 0.25));
+const ffEnd = deploy - Math.min(4, Math.max(2, ffDur * 0.15));
 const cal = estimateTorsoCalibration(imu, track, quat, deploy + 20, landing - 8, {
-  freefall: [exit + 8, deploy - 5],
+  logVersion: data.logVersion,
+  freefall: ffEnd - ffStart >= 2 ? [ffStart, ffEnd] : undefined,
+  allowOfflineAhrs: true,
+  finalApproachWindow: [landing - 18, landing - 5],
 });
 if (!cal) { console.error('calibration failed (no qualifying window)'); process.exit(1); }
 
@@ -66,7 +72,22 @@ console.log(`window: ${w.t0.toFixed(1)}..${w.t1.toFixed(1)} s  score=${w.score.t
 console.log(`  |f| mean=${w.stats.fMagMean_mps2.toFixed(3)} m/s²  std=${w.stats.fMagStd_mps2.toFixed(3)}`);
 console.log(`  gyro RMS=${w.stats.gyroRms_rps.toFixed(4)} rad/s  trackStd=${w.stats.trackStd_deg.toFixed(2)}°`);
 console.log(`  mean track=${w.meanTrack_degT.toFixed(1)}°T  speed=${w.meanSpeed_mps.toFixed(1)} m/s`);
-console.log(`forwardSign=${cal.forwardSign}  quatConvention=${cal.quatConvention}  yawOffset=${cal.yawOffset_deg.toFixed(1)}°`);
+console.log(
+  `mountMethod=${cal.mountMethod}` +
+  (cal.interAxisAngle_deg != null ? ` (angle=${cal.interAxisAngle_deg.toFixed(1)}°)` : '') +
+  `  ahrsSource=${cal.ahrsSource}  quatConvention=${cal.quatConvention}  forwardSign=${cal.forwardSign}`
+);
+console.log(
+  `yawMethod=${cal.yawMethod}  yawOffset=${cal.yawOffset_deg.toFixed(1)}°` +
+  `  yawDrift=${(cal.yawDrift_degPerSec * 60).toFixed(1)}°/min`
+);
+if (cal.windEstimate) {
+  const we = cal.windEstimate;
+  console.log(
+    `  wind: ${we.speed_mps.toFixed(1)} m/s from ${we.fromDir_degT.toFixed(0)}°T (→${we.toDir_degT.toFixed(0)}°T)` +
+    `  canopy Vair=${we.canopyAirspeed_mps.toFixed(1)} m/s  RMS=${we.rms_mps.toFixed(2)} m/s (n=${we.sampleCount}, R=${we.headingResultant.toFixed(2)})`
+  );
+}
 console.log(`tiltResidual=${cal.tiltResidual_deg.toFixed(2)}°  quatGravityAgreement=${cal.quatGravityAgreement_deg.toFixed(2)}°`);
 if (cal.tiltResidual_deg > 15) {
   console.log('!! large tilt residual — attitude series unreliable (old firmware or bad window)');

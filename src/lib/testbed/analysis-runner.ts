@@ -12,6 +12,10 @@ import type { OpeningAnalysis } from '@tempo/core/analysis/opening-anomalies';
 import type {
   TorsoAttitude,
   QuatConvention,
+  MountMethod,
+  AhrsSource,
+  YawCalibrationMethod,
+  WindEstimate,
   ImuSample,
   TrackSample,
   QuatSample,
@@ -59,7 +63,13 @@ export interface TorsoResult {
     window: [number, number];
     forwardSign: 1 | -1;
     quatConvention: QuatConvention;
+    mountMethod?: MountMethod;
+    interAxisAngle_deg?: number;
+    ahrsSource?: AhrsSource;
+    yawMethod?: YawCalibrationMethod;
     yawOffset_deg: number;
+    yawDrift_degPerSec?: number;
+    windEstimate?: WindEstimate;
     tiltResidual_deg: number;
   };
 }
@@ -134,9 +144,17 @@ function computeTorsoOrientation(parsedData: ParsedLogData, events: JumpEvents):
     .filter(p => p.timeOffset !== undefined)
     .map(p => ({ t: p.timeOffset!, w: p.q0, x: p.q1, y: p.q2, z: p.q3 }));
 
+  const ffDur = deploy - exit;
+  const ffStart = exit + Math.min(10, Math.max(4, ffDur * 0.25));
+  const ffEnd = deploy - Math.min(4, Math.max(2, ffDur * 0.15));
+  const freefallRange: [number, number] | undefined =
+    ffEnd - ffStart >= 2 ? [ffStart, ffEnd] : undefined;
+
   const cal = estimateTorsoCalibration(imu, track, quat, deploy + 20, landing - 8, {
     logVersion: parsedData.logVersion,
-    freefall: [exit + 8, deploy - 5],
+    freefall: freefallRange,
+    allowOfflineAhrs: true,
+    finalApproachWindow: [landing - 18, landing - 5],
   });
   if (!cal) return null;
   if (cal.tiltResidual_deg > 15) {
@@ -160,7 +178,13 @@ function computeTorsoOrientation(parsedData: ParsedLogData, events: JumpEvents):
       window: [cal.window.t0, cal.window.t1],
       forwardSign: cal.forwardSign,
       quatConvention: cal.quatConvention,
+      mountMethod: cal.mountMethod,
+      interAxisAngle_deg: cal.interAxisAngle_deg,
+      ahrsSource: cal.ahrsSource,
+      yawMethod: cal.yawMethod,
       yawOffset_deg: cal.yawOffset_deg,
+      yawDrift_degPerSec: cal.yawDrift_degPerSec,
+      windEstimate: cal.windEstimate,
       tiltResidual_deg: cal.tiltResidual_deg,
     },
   };
